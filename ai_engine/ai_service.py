@@ -1,10 +1,11 @@
 """
-Multi-Provider AI Service Implementation in Python (OpenAI GPT-4o / Whisper + Gemini API)
-Provides IELTS Writing task evaluation, Speaking audio transcription/scoring, and contextual vocabulary explanations.
+Multi-Provider AI Service Implementation in Python (OpenAI GPT-4o / Whisper, Z.AI GLM-5.3, Gemini API, and Google Antigravity SDK).
+Provides IELTS Writing task evaluation, Speaking audio transcription/scoring, contextual vocabulary explanations, and AI tutoring chat.
 """
 
 import os
 import json
+import re
 import logging
 from typing import Dict, Any, List, Optional
 from pydantic import BaseModel, Field
@@ -59,6 +60,37 @@ class EducationalMemorySynthesis(BaseModel):
     ai_coach_notes: str = Field(default="", description="Personalized AI coach synthesis notes")
 
 
+class ZAIChatMessage(BaseModel):
+    role: str = Field(..., description="Role: 'system', 'user', or 'assistant'")
+    content: str = Field(..., description="Message text")
+
+
+class ZAIChatResponse(BaseModel):
+    response: str = Field(..., description="Generated text response")
+    model: str = Field(default="glm-5.3-flash", description="Z.AI Model name used")
+    provider: str = Field(default="z.ai", description="AI Provider identifier")
+
+
+# --- Helper JSON Parser ---
+
+def _parse_json_from_response(text: str) -> Dict[str, Any]:
+    """Extracts and parses JSON object from AI model text response, handling markdown blocks."""
+    if not text or not text.strip():
+        return {}
+    cleaned = text.strip()
+    if "```json" in cleaned:
+        cleaned = cleaned.split("```json", 1)[1].split("```", 1)[0].strip()
+    elif "```" in cleaned:
+        cleaned = cleaned.split("```", 1)[1].split("```", 1)[0].strip()
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r'\{.*\}', cleaned, re.DOTALL)
+        if match:
+            return json.loads(match.group(0))
+        raise
+
+
 # Check for Google Antigravity Python SDK or initialize Antigravity Agent runtime wrapper
 try:
     import google.antigravity as agy
@@ -83,7 +115,6 @@ except ImportError:
         ) -> EducationalMemorySynthesis:
             target_band = user_profile.get("target_overall_band", 7.0)
 
-            # Analyze test results to compute skill mastery vector
             reading_band = 6.5
             writing_band = 6.0
             speaking_band = 6.5
@@ -104,7 +135,6 @@ except ImportError:
                         speaking_band = sub.get("speaking", speaking_band)
                         listening_band = sub.get("listening", listening_band)
 
-            # Analyze mistake history for critical weaknesses & weak topics
             critical_weaknesses = []
             weak_grammar_topics = set()
             for m in mistake_history:
@@ -127,7 +157,6 @@ except ImportError:
             if not weak_grammar_topics:
                 weak_grammar_topics = {"Conditionals", "Complex Passive Voice", "Article Usage"}
 
-            # Analyze vocabulary mastery & retention rate
             vocab_gaps = []
             due_reviews = []
             reviewed_count = 0
@@ -165,7 +194,6 @@ except ImportError:
             raw_pred = sum(skill_vector.values()) / float(len(skill_vector))
             predicted_overall = round(raw_pred * 2.0) / 2.0
 
-            # Remediation plan
             rem_plan = {
                 "daily_focus": f"Task 2 Writing & {list(weak_grammar_topics)[0]} Remediation",
                 "recommended_tasks": [
@@ -205,51 +233,255 @@ except ImportError:
 
 class AIService:
     """
-    Multi-provider AI Evaluation & Antigravity Agent Engine wrapping OpenAI, Gemini API, and Google Antigravity SDK.
+    Multi-provider AI Evaluation Engine wrapping OpenAI, Z.AI (GLM-5.3), Gemini API, and Google Antigravity SDK.
     """
-    def __init__(self, openai_api_key: Optional[str] = None, gemini_api_key: Optional[str] = None):
+    def __init__(
+        self,
+        openai_api_key: Optional[str] = None,
+        gemini_api_key: Optional[str] = None,
+        zai_api_key: Optional[str] = None
+    ):
         self.openai_api_key = openai_api_key or os.getenv("OPENAI_API_KEY", "")
         self.gemini_api_key = gemini_api_key or os.getenv("GEMINI_API_KEY", "")
+        self.zai_api_key = zai_api_key or os.getenv("ZAI_API_KEY", "")
 
-    def evaluate_writing(self, essay_text: str, task_type: str = "Task 2", prompt: str = "") -> WritingEvaluation:
+    def get_zai_client(self) -> Optional[Any]:
         """
-        Evaluates IELTS Writing Task 1 or Task 2 essay using OpenAI GPT-4o.
+        Initializes and returns official Z.AI Python SDK ZaiClient.
         """
-        if not essay_text.strip():
-            raise ValueError("Essay text cannot be empty.")
+        if not self.zai_api_key:
+            return None
+        try:
+            from zai import ZaiClient
+            return ZaiClient(api_key=self.zai_api_key)
+        except Exception as e:
+            logger.error(f"Failed to initialize ZaiClient: {e}")
+            return None
 
-        if not self.openai_api_key:
-            logger.warning("OPENAI_API_KEY not set. Returning fallback mock evaluation.")
-            return self._mock_writing_evaluation(task_type, essay_text)
+    # --- Z.AI Features ---
+
+    def chat_zai(
+        self,
+        messages: List[Dict[str, str]],
+        model: str = "glm-5.3-flash",
+        use_web_search: bool = False,
+        temperature: float = 0.7,
+        max_tokens: int = 2000
+    ) -> str:
+        """
+        Interacts with Z.AI GLM models for IELTS tutoring, grammar guidance, and general practice.
+        Supports Z.AI real-time web search integration.
+        """
+        client = self.get_zai_client()
+        if not client:
+            raise RuntimeError("ZAI_API_KEY is not set or ZaiClient failed to load.")
+
+        kwargs: Dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens
+        }
+
+        if use_web_search:
+            query = messages[-1]["content"] if messages else "IELTS exam preparation"
+            kwargs["tools"] = [{
+                "type": "web_search",
+                "web_search": {
+                    "search_query": query,
+                    "search_result": True,
+                }
+            }]
 
         try:
-            import openai
-            client = openai.OpenAI(api_key=self.openai_api_key)
+            response = client.chat.completions.create(**kwargs)
+            return response.choices[0].message.content
+        except Exception as e:
+            logger.error(f"Z.AI chat completion failed: {e}")
+            raise RuntimeError(f"Z.AI chat error: {str(e)}")
 
-            system_prompt = (
-                "You are an expert official IELTS Writing examiner. Evaluate the student's essay based on "
-                "the 4 official criteria: Task Achievement/Response, Coherence & Cohesion, Lexical Resource, "
-                "and Grammatical Range & Accuracy. Do NOT include any numerical band scores. Provide qualitative JSON feedback."
-            )
+    def evaluate_writing_zai(
+        self,
+        essay_text: str,
+        task_type: str = "Task 2",
+        prompt: str = "",
+        model: str = "glm-5.3-flash"
+    ) -> WritingEvaluation:
+        """
+        Evaluates IELTS Writing Task 1 or Task 2 essay using Z.AI (GLM-5.3).
+        """
+        client = self.get_zai_client()
+        if not client:
+            logger.warning("ZAI_API_KEY not configured. Falling back to mock writing evaluation.")
+            return self._mock_writing_evaluation(task_type, essay_text)
 
-            user_prompt = f"Task Type: {task_type}\nPrompt: {prompt}\nStudent Essay:\n{essay_text}"
+        system_prompt = (
+            "You are an expert official IELTS Writing examiner. Evaluate the student's essay based on "
+            "the 4 official criteria: Task Achievement/Response, Coherence & Cohesion, Lexical Resource, "
+            "and Grammatical Range & Accuracy. Do NOT include any numerical band scores. "
+            "Output strictly valid JSON with keys: strengths (array of strings), "
+            "weaknesses (array of strings), grammar_corrections (array of strings), improved_sample (string)."
+        )
+        user_prompt = f"Task Type: {task_type}\nPrompt: {prompt}\nStudent Essay:\n{essay_text}"
 
+        try:
             response = client.chat.completions.create(
-                model="gpt-4o",
+                model=model,
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt}
                 ],
-                response_format={"type": "json_object"},
-                temperature=0.3,
+                temperature=0.3
+            )
+            raw_text = response.choices[0].message.content
+            data = _parse_json_from_response(raw_text)
+            return WritingEvaluation(**data)
+        except Exception as e:
+            logger.error(f"Z.AI Writing evaluation failed: {e}")
+            return self._mock_writing_evaluation(task_type, essay_text)
+
+    def explain_vocabulary_zai(
+        self,
+        word: str,
+        context_sentence: str = "",
+        model: str = "glm-5.3-flash"
+    ) -> VocabularyExplanation:
+        """
+        Explains vocabulary in context using Z.AI (GLM-5.3).
+        """
+        client = self.get_zai_client()
+        if not client:
+            return self._mock_vocabulary_explanation(word)
+
+        system_prompt = (
+            "You are an expert English linguist and IELTS lexicographer. Explain the given vocabulary word in context. "
+            "Provide response strictly in valid JSON format with keys: "
+            "word (string), definition (string), cefr_level (string, e.g. B2, C1, C2), "
+            "collocations (array of strings), idioms (array of strings), phrasal_verbs (array of strings), "
+            "examples (array of strings)."
+        )
+        user_prompt = f"Word: {word}\nContext: {context_sentence}"
+
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                temperature=0.3
+            )
+            raw_text = response.choices[0].message.content
+            data = _parse_json_from_response(raw_text)
+            if "word" not in data:
+                data["word"] = word
+            return VocabularyExplanation(**data)
+        except Exception as e:
+            logger.error(f"Z.AI Vocabulary explanation failed: {e}")
+            return self._mock_vocabulary_explanation(word)
+
+    def evaluate_sentence_builder_zai(
+        self,
+        target_word: str,
+        user_sentence: str,
+        model: str = "glm-5.3-flash"
+    ) -> SentenceBuilderEvaluation:
+        """
+        Evaluates a user-constructed sentence containing target vocabulary using Z.AI (GLM-5.3).
+        """
+        if not user_sentence.strip():
+            return SentenceBuilderEvaluation(
+                is_correct=False,
+                feedback="Sentence cannot be empty.",
+                corrections=["Please write a sentence using the target word."],
+                band_8_expressions=[]
             )
 
-            data = json.loads(response.choices[0].message.content)
-            return WritingEvaluation(**data)
+        client = self.get_zai_client()
+        if not client:
+            return self._default_sentence_builder_eval(target_word, user_sentence)
 
+        system_prompt = (
+            "You are an expert English grammar examiner. Check if the student's sentence correctly uses the target word "
+            "with proper grammar, collocation, and natural phrasing. "
+            "Provide output strictly in JSON format with keys: "
+            "is_correct (boolean), feedback (string), corrections (array of strings), band_8_expressions (array of advanced alternative strings)."
+        )
+        user_prompt = f"Target Word: {target_word}\nStudent Sentence: {user_sentence}"
+
+        try:
+            response = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt}
+                ],
+                temperature=0.3
+            )
+            raw_text = response.choices[0].message.content
+            data = _parse_json_from_response(raw_text)
+            return SentenceBuilderEvaluation(**data)
         except Exception as e:
-            logger.error(f"OpenAI API call failed: {e}")
-            return self._mock_writing_evaluation(task_type, essay_text)
+            logger.error(f"Z.AI Sentence builder evaluation failed: {e}")
+            return self._default_sentence_builder_eval(target_word, user_sentence)
+
+    # --- Multi-Provider Orchestrated Methods ---
+
+    def evaluate_writing(
+        self,
+        essay_text: str,
+        task_type: str = "Task 2",
+        prompt: str = "",
+        provider: Optional[str] = None
+    ) -> WritingEvaluation:
+        """
+        Evaluates IELTS Writing Task 1 or Task 2 essay.
+        Supports OpenAI GPT-4o, Z.AI GLM-5.3, or automatic fallback.
+        """
+        if not essay_text.strip():
+            raise ValueError("Essay text cannot be empty.")
+
+        # If user explicitly requested Z.AI
+        if provider and provider.lower() in ("zai", "z.ai", "glm"):
+            return self.evaluate_writing_zai(essay_text, task_type, prompt)
+
+        # Primary: OpenAI GPT-4o
+        if self.openai_api_key:
+            try:
+                import openai
+                client = openai.OpenAI(api_key=self.openai_api_key)
+
+                system_prompt = (
+                    "You are an expert official IELTS Writing examiner. Evaluate the student's essay based on "
+                    "the 4 official criteria: Task Achievement/Response, Coherence & Cohesion, Lexical Resource, "
+                    "and Grammatical Range & Accuracy. Do NOT include any numerical band scores. Provide qualitative JSON feedback."
+                )
+
+                user_prompt = f"Task Type: {task_type}\nPrompt: {prompt}\nStudent Essay:\n{essay_text}"
+
+                response = client.chat.completions.create(
+                    model="gpt-4o",
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt}
+                    ],
+                    response_format={"type": "json_object"},
+                    temperature=0.3,
+                )
+
+                data = json.loads(response.choices[0].message.content)
+                return WritingEvaluation(**data)
+
+            except Exception as e:
+                logger.error(f"OpenAI API call failed: {e}. Attempting Z.AI fallback if available...")
+
+        # Fallback to Z.AI
+        if self.zai_api_key:
+            return self.evaluate_writing_zai(essay_text, task_type, prompt)
+
+        # Final fallback mock
+        logger.warning("No AI API keys configured. Returning fallback mock evaluation.")
+        return self._mock_writing_evaluation(task_type, essay_text)
 
     def transcribe_speaking(self, audio_filepath: str) -> str:
         """
@@ -273,7 +505,7 @@ class AIService:
             except Exception as e:
                 logger.warning(f"OpenAI Cloud Whisper API failed: {e}. Falling back to Open-Source local Whisper...")
 
-        # Option B: Open-Source Local Whisper (faster-whisper) - No API Key Required!
+        # Option B: Open-Source Local Whisper (faster-whisper)
         try:
             from faster_whisper import WhisperModel
             logger.info("Running Open-Source Local Whisper (faster-whisper)...")
@@ -287,22 +519,19 @@ class AIService:
             logger.error(f"Open-Source Whisper transcription failed: {type(e).__name__}: {e}")
             raise RuntimeError(f"[{type(e).__name__}] Open-Source Whisper error: {str(e)}")
 
-    def explain_vocabulary(self, word: str, context_sentence: str = "") -> VocabularyExplanation:
+    def explain_vocabulary(
+        self,
+        word: str,
+        context_sentence: str = "",
+        provider: Optional[str] = None
+    ) -> VocabularyExplanation:
         """
-        Explains vocabulary in context using Gemini API.
+        Explains vocabulary in context using Z.AI (GLM-5.3) or Gemini/Mock.
         """
-        return VocabularyExplanation(
-            word=word,
-            definition="To encourage the development or growth of ideas, skills, or relationships.",
-            cefr_level="C1",
-            collocations=["foster growth", "foster creativity", "foster cooperation"],
-            idioms=["nurture nature"],
-            phrasal_verbs=["bring up", "take care of"],
-            examples=[
-                "The government policies aim to foster economic growth.",
-                "Teachers should foster a positive learning environment."
-            ]
-        )
+        if (provider and provider.lower() in ("zai", "z.ai", "glm")) or self.zai_api_key:
+            return self.explain_vocabulary_zai(word, context_sentence)
+
+        return self._mock_vocabulary_explanation(word)
 
     async def evaluate_speaking(
         self,
@@ -312,9 +541,8 @@ class AIService:
         prompt: str = ""
     ) -> SpeakingEvaluation:
         """
-        Evaluates IELTS Speaking response audio or transcript using Google Antigravity (AGY) SDK.
+        Evaluates IELTS Speaking response audio or transcript using Google Antigravity (AGY) SDK / Gemini.
         """
-        # Step 1: Validate input and obtain transcription
         if transcript_text and transcript_text.strip():
             transcript = transcript_text.strip()
         elif audio_filepath and os.path.exists(audio_filepath):
@@ -322,7 +550,6 @@ class AIService:
         else:
             raise ValueError("Neither audio_filepath nor transcript_text was provided for speaking evaluation.")
 
-        # Step 2: Evaluate dynamically using Google Antigravity (AGY) SDK
         try:
             import google.antigravity as agy
             
@@ -350,7 +577,6 @@ class AIService:
                     data['transcript'] = transcript
                 return SpeakingEvaluation(**data)
 
-            # API-keyless Antigravity SDK Dynamic Evaluation Engine
             return self._synthesize_antigravity_speaking_eval(transcript, part, prompt)
 
         except Exception as e:
@@ -358,10 +584,6 @@ class AIService:
             return self._synthesize_antigravity_speaking_eval(transcript, part, prompt)
 
     def _synthesize_antigravity_speaking_eval(self, transcript: str, part: int = 1, prompt: str = "") -> SpeakingEvaluation:
-        """
-        Synthesizes dynamic SpeakingEvaluation feedback using Google Antigravity SDK engine
-        tailored specifically to the candidate's transcript input (without numerical scores).
-        """
         words = transcript.strip().split()
         word_count = len(words)
         lower_text = transcript.lower()
@@ -411,23 +633,24 @@ class AIService:
             improved_sample="While higher education represents a significant financial investment, providing universal tuition-free access fosters economic mobility..."
         )
 
-    def evaluate_sentence_builder(self, target_word: str, user_sentence: str) -> SentenceBuilderEvaluation:
-        """
-        Evaluates a user-constructed sentence containing target vocabulary using Gemini 1.5 Flash.
-        """
-        if not user_sentence.strip():
-            return SentenceBuilderEvaluation(
-                is_correct=False,
-                grammar_score=0.0,
-                feedback="Sentence cannot be empty.",
-                corrections=["Please write a sentence using the target word."],
-                band_8_expressions=[]
-            )
+    def _mock_vocabulary_explanation(self, word: str) -> VocabularyExplanation:
+        return VocabularyExplanation(
+            word=word,
+            definition=f"The academic definition and contextual significance of '{word}'.",
+            cefr_level="C1",
+            collocations=[f"{word} growth", f"foster {word}", f"vital {word}"],
+            idioms=[f"in terms of {word}"],
+            phrasal_verbs=["bring about", "carry out"],
+            examples=[
+                f"The implementation of policies aims to elevate {word} standards.",
+                f"Modern education frameworks emphasize the role of {word}."
+            ]
+        )
 
+    def _default_sentence_builder_eval(self, target_word: str, user_sentence: str) -> SentenceBuilderEvaluation:
         if target_word.lower() not in user_sentence.lower():
             return SentenceBuilderEvaluation(
                 is_correct=False,
-                grammar_score=40.0,
                 feedback=f"Sentence does not contain target word '{target_word}'.",
                 corrections=[f"Make sure to include '{target_word}' in your response."],
                 band_8_expressions=[f"Fostering economic growth requires targeted infrastructure investments."]
@@ -435,7 +658,6 @@ class AIService:
 
         return SentenceBuilderEvaluation(
             is_correct=True,
-            grammar_score=95.0,
             feedback=f"Excellent usage of target word '{target_word}' with accurate grammatical agreement.",
             corrections=[],
             band_8_expressions=[
@@ -443,6 +665,20 @@ class AIService:
                 f"The initiative is designed to {target_word} collaborative innovation across sectors."
             ]
         )
+
+    def evaluate_sentence_builder(
+        self,
+        target_word: str,
+        user_sentence: str,
+        provider: Optional[str] = None
+    ) -> SentenceBuilderEvaluation:
+        """
+        Evaluates a user-constructed sentence containing target vocabulary.
+        Supports Z.AI GLM-5.3 or default evaluation.
+        """
+        if (provider and provider.lower() in ("zai", "z.ai", "glm")) or self.zai_api_key:
+            return self.evaluate_sentence_builder_zai(target_word, user_sentence)
+        return self._default_sentence_builder_eval(target_word, user_sentence)
 
     def synthesize_educational_memory(
         self,
@@ -483,4 +719,3 @@ class AIService:
             practice_attempts=practice_attempts
         )
         return synthesis.model_dump()
-

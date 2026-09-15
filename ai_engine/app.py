@@ -1,30 +1,34 @@
 """
 FastAPI REST Application for Multi-Provider AI Engine Service.
-Exposes endpoints for OpenAI GPT-4o Writing Evaluation, Whisper Transcription, Gemini Speaking Evaluation, and Vocabulary Explanations.
+Exposes endpoints for OpenAI GPT-4o Writing Evaluation, Whisper Transcription,
+Z.AI GLM-5.3 Evaluation/Chat/Search, Gemini Speaking Evaluation, and Vocabulary Explanations.
 """
 
 import os
 import tempfile
 import logging
-from typing import Optional
+from typing import Optional, List
 from fastapi import FastAPI, HTTPException, status, UploadFile, File, Form, Body
 from pydantic import BaseModel, Field
 
 from ai_service import (
     AIService, WritingEvaluation, VocabularyExplanation, SpeakingEvaluation,
-    SentenceBuilderEvaluation, EducationalMemorySynthesis
+    SentenceBuilderEvaluation, EducationalMemorySynthesis,
+    ZAIChatMessage, ZAIChatResponse
 )
 
 logger = logging.getLogger("ai_service_app")
 
 app = FastAPI(
-    title="Easy IELTS Python AI Engine Microservice",
-    description="Python AI Service using OpenAI GPT-4o, Whisper, Gemini API, and Google Antigravity SDK",
-    version="1.0.0"
+    title="Easy English AI Engine Microservice",
+    description="Python AI Service integrating OpenAI GPT-4o, Whisper, Z.AI (GLM-5.3), Gemini API, and Google Antigravity SDK",
+    version="1.1.0"
 )
 
 ai_engine = AIService()
 
+
+# --- Request Models ---
 
 class WritingRequest(BaseModel):
     essay_text: Optional[str] = Field(default="", description="Student essay response")
@@ -32,6 +36,7 @@ class WritingRequest(BaseModel):
     text: Optional[str] = Field(default="", description="Alternative text key")
     task_type: str = Field(default="Task 2", description="Task 1 or Task 2")
     prompt: str = Field(default="", description="IELTS prompt text")
+    provider: Optional[str] = Field(default=None, description="Preferred AI provider ('openai', 'zai', 'gemini')")
 
     def get_text(self) -> str:
         return (self.essay_text or self.essay or self.text or "").strip()
@@ -40,6 +45,7 @@ class WritingRequest(BaseModel):
 class VocabRequest(BaseModel):
     word: str
     context_sentence: Optional[str] = ""
+    provider: Optional[str] = Field(default=None, description="Preferred AI provider ('openai', 'zai', 'gemini')")
 
 
 class SpeakingRequest(BaseModel):
@@ -49,20 +55,66 @@ class SpeakingRequest(BaseModel):
     audio_filepath: Optional[str] = Field(default=None, description="Path to audio file if already uploaded")
 
 
-@app.get("/health")
-def health_check():
-    return {"status": "ok", "service": "easy_ielts_python_ai_engine"}
+class SentenceBuilderRequest(BaseModel):
+    target_word: Optional[str] = Field(default="", description="Target word")
+    target: Optional[str] = Field(default="", description="Alternative target key")
+    word: Optional[str] = Field(default="", description="Alternative word key")
+    user_sentence: Optional[str] = Field(default="", description="User sentence")
+    sentence: Optional[str] = Field(default="", description="Alternative sentence key")
+    user_input: Optional[str] = Field(default="", description="Alternative user_input key")
+    text: Optional[str] = Field(default="", description="Alternative text key")
+    provider: Optional[str] = Field(default=None, description="Preferred AI provider ('openai', 'zai', 'gemini')")
+
+    def get_target(self) -> str:
+        return (self.target_word or self.target or self.word or "").strip()
+
+    def get_sentence(self) -> str:
+        return (self.user_sentence or self.sentence or self.user_input or self.text or "").strip()
+
+
+class ZAIChatRequest(BaseModel):
+    messages: List[ZAIChatMessage] = Field(..., description="Chat message history for Z.AI AI Tutor")
+    model: str = Field(default="glm-5.3-flash", description="Z.AI GLM Model name (e.g., glm-5.3-flash, glm-4, glm-4-flash)")
+    use_web_search: bool = Field(default=False, description="Enable Z.AI real-time web search tool")
+    temperature: float = Field(default=0.7, ge=0.0, le=2.0, description="Sampling temperature")
+    max_tokens: int = Field(default=2000, ge=1, le=8192, description="Maximum completion tokens")
+
+
+class AICoachRequest(BaseModel):
+    user_id: Optional[str] = ""
+    user_profile: dict = Field(default_factory=dict)
+    mistake_history: list = Field(default_factory=list)
+    vocab_mastery: Optional[list] = Field(default_factory=list)
+    test_results: Optional[list] = Field(default_factory=list)
+    practice_attempts: Optional[list] = Field(default_factory=list)
 
 
 class TranscriptionResponse(BaseModel):
-    transcript: str = Field(..., description="Transcribed text from OpenAI Whisper")
+    transcript: str = Field(..., description="Transcribed text from Whisper")
 
+
+# --- General Endpoints ---
+
+@app.get("/health")
+def health_check():
+    return {
+        "status": "ok",
+        "service": "easy_english_ai_engine",
+        "providers": {
+            "openai": bool(ai_engine.openai_api_key),
+            "zai": bool(ai_engine.zai_api_key),
+            "gemini": bool(ai_engine.gemini_api_key)
+        }
+    }
+
+
+# --- Transcription ---
 
 @app.post("/v1/ai/transcribe-speaking", response_model=TranscriptionResponse)
 @app.post("/api/v1/ai/transcribe-speaking", response_model=TranscriptionResponse)
 async def transcribe_speaking(file: UploadFile = File(...)):
     """
-    Transcribes uploaded speaking audio file using OpenAI Whisper API (whisper-1).
+    Transcribes uploaded speaking audio file using OpenAI Whisper API (whisper-1) or Open-Source Faster-Whisper.
     """
     if not file:
         raise HTTPException(status_code=400, detail="Audio file must be provided.")
@@ -78,8 +130,8 @@ async def transcribe_speaking(file: UploadFile = File(...)):
         text = ai_engine.transcribe_speaking(temp_file.name)
         return TranscriptionResponse(transcript=text)
     except Exception as e:
-        logger.error(f"Whisper transcription failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Whisper transcription failed: {str(e)}")
+        logger.error(f"Transcribe speaking failed: {e}")
+        raise HTTPException(status_code=500, detail=f"Transcribe speaking failed: {str(e)}")
     finally:
         if os.path.exists(temp_file.name):
             try:
@@ -87,6 +139,8 @@ async def transcribe_speaking(file: UploadFile = File(...)):
             except Exception as e:
                 logger.warning(f"Failed to remove temp audio file: {e}")
 
+
+# --- Writing Evaluation ---
 
 @app.post("/v1/ai/evaluate-writing", response_model=WritingEvaluation)
 @app.post("/api/v1/ai/evaluate-writing", response_model=WritingEvaluation)
@@ -96,14 +150,18 @@ def evaluate_writing(req: WritingRequest):
     essay_content = req.get_text()
     if not essay_content:
         raise HTTPException(status_code=400, detail="Essay text cannot be empty.")
-    return ai_engine.evaluate_writing(essay_content, req.task_type, req.prompt)
+    return ai_engine.evaluate_writing(essay_content, req.task_type, req.prompt, provider=req.provider)
 
+
+# --- Vocabulary Explanation ---
 
 @app.post("/v1/ai/explain-vocabulary", response_model=VocabularyExplanation)
 @app.post("/api/v1/ai/explain-vocabulary", response_model=VocabularyExplanation)
 def explain_vocabulary(req: VocabRequest):
-    return ai_engine.explain_vocabulary(req.word, req.context_sentence)
+    return ai_engine.explain_vocabulary(req.word, req.context_sentence, provider=req.provider)
 
+
+# --- Speaking Evaluation ---
 
 @app.post("/v1/ai/evaluate-speaking", response_model=SpeakingEvaluation)
 @app.post("/api/v1/ai/evaluate-speaking", response_model=SpeakingEvaluation)
@@ -164,30 +222,7 @@ async def evaluate_speaking(
                 logger.warning(f"Failed to remove temp audio file: {e}")
 
 
-class SentenceBuilderRequest(BaseModel):
-    target_word: Optional[str] = Field(default="", description="Target word")
-    target: Optional[str] = Field(default="", description="Alternative target key")
-    word: Optional[str] = Field(default="", description="Alternative word key")
-    user_sentence: Optional[str] = Field(default="", description="User sentence")
-    sentence: Optional[str] = Field(default="", description="Alternative sentence key")
-    user_input: Optional[str] = Field(default="", description="Alternative user_input key")
-    text: Optional[str] = Field(default="", description="Alternative text key")
-
-    def get_target(self) -> str:
-        return (self.target_word or self.target or self.word or "").strip()
-
-    def get_sentence(self) -> str:
-        return (self.user_sentence or self.sentence or self.user_input or self.text or "").strip()
-
-
-class AICoachRequest(BaseModel):
-    user_id: Optional[str] = ""
-    user_profile: dict = Field(default_factory=dict)
-    mistake_history: list = Field(default_factory=list)
-    vocab_mastery: Optional[list] = Field(default_factory=list)
-    test_results: Optional[list] = Field(default_factory=list)
-    practice_attempts: Optional[list] = Field(default_factory=list)
-
+# --- Sentence Builder ---
 
 @app.post("/v1/ai/evaluate-sentence-builder", response_model=SentenceBuilderEvaluation)
 @app.post("/api/v1/ai/evaluate-sentence-builder", response_model=SentenceBuilderEvaluation)
@@ -197,8 +232,66 @@ def evaluate_sentence_builder(req: SentenceBuilderRequest):
     sentence_content = req.get_sentence()
     if not sentence_content:
         raise HTTPException(status_code=400, detail="Sentence text cannot be empty.")
-    return ai_engine.evaluate_sentence_builder(req.get_target(), sentence_content)
+    return ai_engine.evaluate_sentence_builder(req.get_target(), sentence_content, provider=req.provider)
 
+
+# --- Z.AI Dedicated Endpoints ---
+
+@app.post("/v1/ai/zai/chat", response_model=ZAIChatResponse)
+@app.post("/api/v1/ai/zai/chat", response_model=ZAIChatResponse)
+def zai_chat(req: ZAIChatRequest):
+    """
+    Chat with Z.AI GLM models (e.g., glm-5.3-flash) for IELTS tutoring, conversation, or grammar assistance with optional Web Search.
+    """
+    messages_payload = [{"role": m.role, "content": m.content} for m in req.messages]
+    try:
+        reply = ai_engine.chat_zai(
+            messages=messages_payload,
+            model=req.model,
+            use_web_search=req.use_web_search,
+            temperature=req.temperature,
+            max_tokens=req.max_tokens
+        )
+        return ZAIChatResponse(response=reply, model=req.model, provider="z.ai")
+    except Exception as e:
+        logger.error(f"Z.AI chat endpoint error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/v1/ai/zai/evaluate-writing", response_model=WritingEvaluation)
+@app.post("/api/v1/ai/zai/evaluate-writing", response_model=WritingEvaluation)
+def zai_evaluate_writing(req: WritingRequest):
+    """
+    Directly evaluates IELTS writing essay using Z.AI GLM-5.3.
+    """
+    essay_content = req.get_text()
+    if not essay_content:
+        raise HTTPException(status_code=400, detail="Essay text cannot be empty.")
+    return ai_engine.evaluate_writing_zai(essay_content, req.task_type, req.prompt)
+
+
+@app.post("/v1/ai/zai/explain-vocabulary", response_model=VocabularyExplanation)
+@app.post("/api/v1/ai/zai/explain-vocabulary", response_model=VocabularyExplanation)
+def zai_explain_vocabulary(req: VocabRequest):
+    """
+    Directly explains vocabulary in context using Z.AI GLM-5.3.
+    """
+    return ai_engine.explain_vocabulary_zai(req.word, req.context_sentence)
+
+
+@app.post("/v1/ai/zai/evaluate-sentence-builder", response_model=SentenceBuilderEvaluation)
+@app.post("/api/v1/ai/zai/evaluate-sentence-builder", response_model=SentenceBuilderEvaluation)
+def zai_evaluate_sentence_builder(req: SentenceBuilderRequest):
+    """
+    Directly evaluates a sentence builder response using Z.AI GLM-5.3.
+    """
+    sentence_content = req.get_sentence()
+    if not sentence_content:
+        raise HTTPException(status_code=400, detail="Sentence text cannot be empty.")
+    return ai_engine.evaluate_sentence_builder_zai(req.get_target(), sentence_content)
+
+
+# --- Educational Memory & AI Coach ---
 
 @app.post("/v1/ai/synthesize-memory", response_model=EducationalMemorySynthesis)
 @app.post("/api/v1/ai/synthesize-memory", response_model=EducationalMemorySynthesis)
@@ -226,5 +319,4 @@ def generate_ai_coach_plan(req: AICoachRequest):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("app:app", host="0.0.0.0", port=8000, reload=True)
-
+    uvicorn.run("app:app", host="0.0.0.0", port=8001, reload=True)
