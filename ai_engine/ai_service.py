@@ -231,6 +231,38 @@ except ImportError:
             )
 
 
+def _patch_av_metadata_errors():
+    """
+    Compatibility shim for PyAV 19.0.0+ removing the 'metadata_errors' keyword argument
+    from av.open(). faster-whisper <= 1.2.1 still passes metadata_errors="ignore"
+    when decoding audio files.
+    """
+    try:
+        import av
+        if getattr(av, "_metadata_errors_patched", False):
+            return
+        _orig_open = av.open
+
+        def _patched_open(*args, **kwargs):
+            if "metadata_errors" in kwargs:
+                try:
+                    return _orig_open(*args, **kwargs)
+                except TypeError as err:
+                    if "metadata_errors" in str(err):
+                        kwargs.pop("metadata_errors", None)
+                        return _orig_open(*args, **kwargs)
+                    raise
+            return _orig_open(*args, **kwargs)
+
+        av.open = _patched_open
+        av._metadata_errors_patched = True
+    except Exception:
+        pass
+
+
+_patch_av_metadata_errors()
+
+
 class AIService:
     """
     Multi-provider AI Evaluation Engine wrapping OpenAI, Z.AI (GLM-5.3), Gemini API, and Google Antigravity SDK.
@@ -244,6 +276,7 @@ class AIService:
         self.openai_api_key = openai_api_key or os.getenv("OPENAI_API_KEY", "")
         self.gemini_api_key = gemini_api_key or os.getenv("GEMINI_API_KEY", "")
         self.zai_api_key = zai_api_key or os.getenv("ZAI_API_KEY", "")
+        self._whisper_model = None
 
     def get_zai_client(self) -> Optional[Any]:
         """
@@ -507,14 +540,16 @@ class AIService:
 
         # Option B: Open-Source Local Whisper (faster-whisper)
         try:
+            _patch_av_metadata_errors()
             from faster_whisper import WhisperModel
+            if self._whisper_model is None:
+                logger.info("Initializing Open-Source Local Whisper model ('tiny')...")
+                self._whisper_model = WhisperModel("tiny", device="cpu", compute_type="int8")
+
             logger.info("Running Open-Source Local Whisper (faster-whisper)...")
-            model = WhisperModel("tiny", device="cpu", compute_type="int8")
-            segments, info = model.transcribe(audio_filepath, beam_size=5)
+            segments, info = self._whisper_model.transcribe(audio_filepath, beam_size=5)
             text = " ".join([segment.text for segment in segments]).strip()
-            if text:
-                return text
-            raise RuntimeError("Local Whisper transcription returned empty text.")
+            return text
         except Exception as e:
             logger.error(f"Open-Source Whisper transcription failed: {type(e).__name__}: {e}")
             raise RuntimeError(f"[{type(e).__name__}] Open-Source Whisper error: {str(e)}")
