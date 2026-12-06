@@ -1,8 +1,9 @@
+import json
 import os
 import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, patch
 
 from fastapi.testclient import TestClient
 
@@ -19,11 +20,13 @@ class TextFeatureTests(unittest.TestCase):
         with patch.dict(os.environ, OPENAI_API_KEY="", GEMINI_API_KEY="", ZAI_API_KEY=""):
             self.engine = AIService()
         self.enterContext(patch.object(app, "ai_engine", self.engine))
-        self.openai = Mock()
-        self.zai = Mock()
+        self.openai = MagicMock()
+        self.zai = MagicMock()
         self.enterContext(patch.dict(sys.modules, openai=self.openai, zai=self.zai))
         self.client = self.enterContext(TestClient(app.app))
-        self.openai_completion = self.openai.OpenAI.return_value.chat.completions.create
+        openai_client = self.openai.OpenAI.return_value
+        openai_client.__enter__.return_value = openai_client
+        self.openai_completion = openai_client.chat.completions.create
         self.zai_completion = self.zai.ZaiClient.return_value.chat.completions.create
 
     def test_writing_routes_accept_legacy_keys_and_preserve_precedence(self):
@@ -99,7 +102,10 @@ class TextFeatureTests(unittest.TestCase):
 
     def test_sentence_builder_routes_accept_legacy_keys(self):
         self.engine.zai_api_key = "test-zai"
-        self.zai_completion.side_effect = RuntimeError("Provider offline")
+        self.zai_completion.return_value = completion(
+            '{"is_correct": true, "feedback": "Alleviate is used naturally.", "corrections": [], '
+            '"band_8_expressions": ["The treatment was introduced to alleviate chronic pain."]}'
+        )
         for path, payload in (
             ("/v1/ai/evaluate-sentence-builder", {"target_word": "alleviate", "user_sentence": "We alleviate pain."}),
             ("/api/v1/ai/evaluate-sentence-builder", {"target": "alleviate", "sentence": "We ALLEVIATE pain."}),
@@ -110,13 +116,83 @@ class TextFeatureTests(unittest.TestCase):
                 response = self.client.post(path, json=payload)
                 self.assertEqual(response.status_code, 200)
                 self.assertTrue(response.json()["is_correct"])
+                self.assertEqual(response.json()["feedback"], "Alleviate is used naturally.")
         self.assertEqual(self.zai_completion.call_count, 4)
 
         url = "/api/v1/ai/zai/evaluate-sentence-builder"
-        response = self.client.post(url, json={"target": "alleviate", "sentence": "We help."})
-        self.assertFalse(response.json()["is_correct"])
         response = self.client.post(url, json={"sentence": " "})
         self.assertEqual((response.status_code, response.json()), (400, {"detail": "Sentence text cannot be empty."}))
+
+    def test_sentence_builder_rejects_fragments_without_a_provider(self):
+        url = "/api/v1/ai/evaluate-sentence-builder"
+        for sentence in ("fuh", "Foster!", "?!"):
+            with self.subTest(sentence=sentence):
+                response = self.client.post(url, json={"target_word": "Foster", "user_sentence": sentence})
+                self.assertEqual(response.status_code, 200)
+                self.assertFalse(response.json()["is_correct"])
+                self.assertIn("complete academic sentence", response.json()["feedback"])
+                self.assertIn("Foster", response.json()["feedback"])
+                self.assertEqual(response.json()["corrections"], [])
+        self.zai_completion.assert_not_called()
+        self.openai_completion.assert_not_called()
+
+        response = self.client.post(url, json={"target_word": "Foster", "user_sentence": "Foster gibberish here."})
+        self.assertEqual(response.status_code, 503)
+
+    def test_sentence_builder_passes_prompt_and_returns_specific_feedback(self):
+        self.engine.zai_api_key = "test-zai"
+        result = {
+            "is_correct": False,
+            "feedback": "The sentence needs a subordinate clause or passive voice.",
+            "corrections": ["Add a clause beginning with 'although'."],
+            "band_8_expressions": ["Although initial costs are high, the policy fosters long-term growth."],
+        }
+        self.zai_completion.return_value = completion(json.dumps(result))
+        response = self.client.post("/api/v1/ai/evaluate-sentence-builder", json={
+            "target_word": "Foster",
+            "user_sentence": "The policy fosters growth.",
+            "prompt": "Include a subordinate clause or use passive voice.",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), result)
+        messages = self.zai_completion.call_args.kwargs["messages"]
+        self.assertEqual(json.loads(messages[1]["content"]), {
+            "target_word": "Foster",
+            "student_sentence": "The policy fosters growth.",
+            "exercise_instructions": "Include a subordinate clause or use passive voice.",
+        })
+
+    def test_sentence_builder_uses_openai_when_zai_fails(self):
+        self.engine.zai_api_key = "test-zai"
+        self.engine.openai_api_key = "test-openai"
+        self.zai_completion.return_value = completion('{"is_correct": "true", "feedback": "Invalid verdict"}')
+        payload = {"target_word": "Foster", "user_sentence": "Growth was fostered by the new policy."}
+        self.openai_completion.return_value = completion('{"is_correct": true, "feedback": "Natural use of passive voice."}')
+
+        response = self.client.post("/api/v1/ai/evaluate-sentence-builder", json=payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["feedback"], "Natural use of passive voice.")
+        self.openai_completion.assert_called_once()
+
+        response = self.client.post("/api/v1/ai/zai/evaluate-sentence-builder", json=payload)
+        self.assertEqual(response.status_code, 503)
+        self.openai_completion.assert_called_once()
+
+    def test_free_sentence_accepts_short_informal_writing(self):
+        self.engine.zai_api_key = "test-zai"
+        self.zai_completion.return_value = completion(
+            '{"is_correct": true, "feedback": "A grammatical imperative."}'
+        )
+        response = self.client.post("/api/v1/ai/evaluate-sentence-builder", json={
+            "user_sentence": "Go!",
+            "free_writing": True,
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["is_correct"])
+        self.assertIn(
+            "Accept informal English",
+            self.zai_completion.call_args.kwargs["messages"][0]["content"],
+        )
 
     def test_zai_chat_web_search_and_errors(self):
         messages = [{"role": "user", "content": "IELTS writing examples"}]

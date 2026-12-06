@@ -25,7 +25,7 @@ def is_zai_provider(provider: Optional[str]) -> bool:
     return bool(provider and provider.lower() in ("zai", "z.ai", "glm"))
 
 
-def get_zai_client(api_key: str) -> Optional[Any]:
+def get_zai_client(api_key: str, *, max_retries: Optional[int] = None) -> Optional[Any]:
     """
     Initializes and returns official Z.AI Python SDK ZaiClient.
     """
@@ -33,7 +33,8 @@ def get_zai_client(api_key: str) -> Optional[Any]:
         return None
     try:
         from zai import ZaiClient
-        return ZaiClient(api_key=api_key)
+        options = {} if max_retries is None else {"max_retries": max_retries}
+        return ZaiClient(api_key=api_key, **options)
     except Exception as e:
         logger.error(f"Failed to initialize ZaiClient: {e}")
         return None

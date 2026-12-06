@@ -42,8 +42,8 @@ class AIService:
         self.zai_api_key = zai_api_key or os.getenv("ZAI_API_KEY", "")
         self._transcriber = speaking.WhisperTranscriber()
 
-    def get_zai_client(self) -> Optional[Any]:
-        return zai_provider.get_zai_client(self.zai_api_key)
+    def get_zai_client(self, *, max_retries: Optional[int] = None) -> Optional[Any]:
+        return zai_provider.get_zai_client(self.zai_api_key, max_retries=max_retries)
 
     def chat_zai(
         self,
@@ -110,11 +110,19 @@ class AIService:
         target_word: str,
         user_sentence: str,
         provider: Optional[str] = None,
+        *,
+        prompt: str = "",
+        free_writing: bool = False,
     ) -> SentenceBuilderEvaluation:
         return sentence_builder.evaluate_sentence_builder(
             target_word, user_sentence, provider,
+            prompt=prompt,
+            free_writing=free_writing,
             zai_api_key=self.zai_api_key,
-            evaluate_with_zai=self.evaluate_sentence_builder_zai,
+            openai_api_key=self.openai_api_key,
+            evaluate_with_zai=lambda: self.evaluate_sentence_builder_zai(
+                target_word, user_sentence, prompt=prompt, free_writing=free_writing,
+            ),
         )
 
     def evaluate_sentence_builder_zai(
@@ -122,9 +130,14 @@ class AIService:
         target_word: str,
         user_sentence: str,
         model: str = "glm-5.3-flash",
+        *,
+        prompt: str = "",
+        free_writing: bool = False,
     ) -> SentenceBuilderEvaluation:
         return sentence_builder.evaluate_sentence_builder_zai(
-            target_word, user_sentence, model, get_client=self.get_zai_client,
+            target_word, user_sentence, model, prompt=prompt,
+            free_writing=free_writing,
+            get_client=lambda: self.get_zai_client(max_retries=0),
         )
 
     def transcribe_speaking(self, audio_filepath: str) -> str:

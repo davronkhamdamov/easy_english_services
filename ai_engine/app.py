@@ -8,7 +8,8 @@ import os
 import tempfile
 import logging
 from typing import Optional, List
-from fastapi import FastAPI, HTTPException, status, UploadFile, File, Form, Body
+from fastapi import FastAPI, HTTPException, Request, status, UploadFile, File, Form, Body
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from ai_service import (
@@ -16,6 +17,7 @@ from ai_service import (
     SentenceBuilderEvaluation, EducationalMemorySynthesis,
     ZAIChatMessage, ZAIChatResponse
 )
+from sentence_builder import SentenceBuilderUnavailable
 
 logger = logging.getLogger("ai_service_app")
 
@@ -63,6 +65,8 @@ class SentenceBuilderRequest(BaseModel):
     sentence: Optional[str] = Field(default="", description="Alternative sentence key")
     user_input: Optional[str] = Field(default="", description="Alternative user_input key")
     text: Optional[str] = Field(default="", description="Alternative text key")
+    prompt: str = Field(default="", description="Exercise instructions shown to the learner")
+    free_writing: bool = False
     provider: Optional[str] = Field(default=None, description="Preferred AI provider ('openai', 'zai', 'gemini')")
 
     def get_target(self) -> str:
@@ -224,6 +228,14 @@ async def evaluate_speaking(
 
 # --- Sentence Builder ---
 
+@app.exception_handler(SentenceBuilderUnavailable)
+async def sentence_builder_unavailable(_request: Request, _exc: SentenceBuilderUnavailable):
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"detail": "Sentence evaluation is temporarily unavailable."},
+    )
+
+
 @app.post("/v1/ai/evaluate-sentence-builder", response_model=SentenceBuilderEvaluation)
 @app.post("/api/v1/ai/evaluate-sentence-builder", response_model=SentenceBuilderEvaluation)
 @app.post("/api/v1/grammar/evaluate", response_model=SentenceBuilderEvaluation)
@@ -232,7 +244,10 @@ def evaluate_sentence_builder(req: SentenceBuilderRequest):
     sentence_content = req.get_sentence()
     if not sentence_content:
         raise HTTPException(status_code=400, detail="Sentence text cannot be empty.")
-    return ai_engine.evaluate_sentence_builder(req.get_target(), sentence_content, provider=req.provider)
+    return ai_engine.evaluate_sentence_builder(
+        req.get_target(), sentence_content, provider=req.provider, prompt=req.prompt,
+        free_writing=req.free_writing,
+    )
 
 
 # --- Z.AI Dedicated Endpoints ---
@@ -288,7 +303,9 @@ def zai_evaluate_sentence_builder(req: SentenceBuilderRequest):
     sentence_content = req.get_sentence()
     if not sentence_content:
         raise HTTPException(status_code=400, detail="Sentence text cannot be empty.")
-    return ai_engine.evaluate_sentence_builder_zai(req.get_target(), sentence_content)
+    return ai_engine.evaluate_sentence_builder_zai(
+        req.get_target(), sentence_content, prompt=req.prompt, free_writing=req.free_writing,
+    )
 
 
 # --- Educational Memory & AI Coach ---

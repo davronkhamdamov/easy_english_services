@@ -13,6 +13,6 @@ All file paths below start in `ai_engine/`. Run `python -m uvicorn app:app` and 
 | Change memory synthesis or coach plans | `educational_memory.py` → `GoogleAntigravityAgent.synthesize_educational_memory`. HTTP starts at `app.py` → `synthesize_memory` or `generate_ai_coach_plan`. | `test_educational_memory.py` |
 | Change Z.AI chat, web search, or shared JSON parsing | `zai_provider.py` → `chat_zai`, `get_zai_client`, or `parse_json_from_response`. HTTP chat starts at `app.py` → `zai_chat`. | `test_text_features.py` |
 
-- Writing tries OpenAI first unless the request selects Z.AI. Vocabulary and sentence builder use Z.AI whenever it is configured or requested. Their local fallbacks live with each feature.
+- Writing tries OpenAI first unless the request selects Z.AI. Vocabulary uses Z.AI whenever configured or requested. Sentence Builder screens out single-word answers locally, then tries Z.AI and OpenAI in that order. Requests explicitly for Z.AI use only that provider. Full sentence evaluation returns HTTP 503 if no provider can grade the answer.
 - The FastAPI worker shares one `AIService` and one lazily loaded local Whisper model across requests. `speaking.py` patches `av.open` at import and checks the patch again before local decoding.
 - Memory synthesis selects the local agent only when importing the Antigravity SDK fails. Its local agent accepts legacy `topic_category` and `word_details.word` fields. Speaking feedback has its own local fallback for SDK or cloud errors.
