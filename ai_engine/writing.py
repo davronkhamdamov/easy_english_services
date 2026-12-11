@@ -11,6 +11,10 @@ from zai_provider import is_zai_provider, parse_json_from_response
 logger = logging.getLogger("ai_service")
 
 
+class WritingUnavailable(RuntimeError):
+    """The configured providers could not evaluate the essay."""
+
+
 class WritingEvaluation(BaseModel):
     strengths: List[str] = Field(default_factory=list)
     weaknesses: List[str] = Field(default_factory=list)
@@ -63,18 +67,19 @@ def evaluate_writing(
             )
 
             data = json.loads(response.choices[0].message.content)
-            return WritingEvaluation(**data)
+            result = WritingEvaluation(**data)
+            if not (result.strengths or result.weaknesses or result.grammar_corrections or result.improved_sample.strip()):
+                raise ValueError("The provider returned no feedback.")
+            return result
 
-        except Exception as e:
-            logger.error(f"OpenAI API call failed: {e}. Attempting Z.AI fallback if available...")
+        except Exception:
+            logger.warning("OpenAI Writing evaluation failed.")
 
     # Fallback to Z.AI
     if zai_api_key:
         return evaluate_with_zai(essay_text, task_type, prompt)
 
-    # Final fallback mock
-    logger.warning("No AI API keys configured. Returning fallback mock evaluation.")
-    return _mock_writing_evaluation()
+    raise WritingUnavailable()
 
 
 def evaluate_writing_zai(
@@ -90,8 +95,7 @@ def evaluate_writing_zai(
     """
     client = get_client()
     if not client:
-        logger.warning("ZAI_API_KEY not configured. Falling back to mock writing evaluation.")
-        return _mock_writing_evaluation()
+        raise WritingUnavailable()
 
     system_prompt = (
         "You are an expert official IELTS Writing examiner. Evaluate the student's essay based on "
@@ -113,24 +117,10 @@ def evaluate_writing_zai(
         )
         raw_text = response.choices[0].message.content
         data = parse_json_from_response(raw_text)
-        return WritingEvaluation(**data)
-    except Exception as e:
-        logger.error(f"Z.AI Writing evaluation failed: {e}")
-        return _mock_writing_evaluation()
-
-
-def _mock_writing_evaluation() -> WritingEvaluation:
-    return WritingEvaluation(
-        strengths=[
-            "Well-developed body paragraphs with clear topic sentences.",
-            "Effective use of academic connectors (e.g. Furthermore, Consequently)."
-        ],
-        weaknesses=[
-            "Minor repetition of vocabulary in paragraph 3.",
-            "Slight punctuation inaccuracy in sentence 2."
-        ],
-        grammar_corrections=[
-            "Original: 'It have many benefits'... Correction: 'It has many benefits'"
-        ],
-        improved_sample="While higher education represents a significant financial investment, providing universal tuition-free access fosters economic mobility..."
-    )
+        result = WritingEvaluation(**data)
+        if not (result.strengths or result.weaknesses or result.grammar_corrections or result.improved_sample.strip()):
+            raise ValueError("The provider returned no feedback.")
+        return result
+    except Exception as exc:
+        logger.warning("Z.AI Writing evaluation failed.")
+        raise WritingUnavailable() from exc

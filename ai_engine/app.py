@@ -4,13 +4,17 @@ Exposes endpoints for OpenAI GPT-4o Writing Evaluation, Whisper Transcription,
 Z.AI GLM-5.3 Evaluation/Chat/Search, Gemini Speaking Evaluation, and Vocabulary Explanations.
 """
 
+import hmac
 import os
+from contextlib import asynccontextmanager
 import tempfile
 import logging
 from typing import Optional, List
-from fastapi import FastAPI, HTTPException, Request, status, UploadFile, File, Form, Body
+from fastapi import FastAPI, HTTPException, Request, status, UploadFile, File
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile as FormUploadFile
 
 from ai_service import (
     AIService, WritingEvaluation, VocabularyExplanation, SpeakingEvaluation,
@@ -18,6 +22,7 @@ from ai_service import (
     ZAIChatMessage, ZAIChatResponse
 )
 from sentence_builder import SentenceBuilderUnavailable
+from writing import WritingUnavailable
 
 logger = logging.getLogger("ai_service_app")
 
@@ -28,6 +33,77 @@ app = FastAPI(
 )
 
 ai_engine = AIService()
+MAX_AUDIO_BYTES = 10 * 1024 * 1024
+MAX_AUDIO_SECONDS = 180
+AUDIO_FORMATS = {
+    ".aac": "aac",
+    ".flac": "flac",
+    ".m4a": "mov",
+    ".mp3": "mp3",
+    ".mp4": "mov",
+    ".ogg": "ogg",
+    ".wav": "wav",
+    ".webm": "matroska",
+}
+
+
+
+@app.middleware("http")
+async def require_engine_key(request: Request, call_next):
+    secret = os.environ.get("AI_ENGINE_SECRET", "")
+    if secret and request.url.path != "/health":
+        supplied = request.headers.get("X-AI-Engine-Key", "")
+        if not hmac.compare_digest(supplied.encode(), secret.encode()):
+            return JSONResponse(status_code=401, content={"detail": "Service authentication required."})
+    return await call_next(request)
+
+
+def validate_audio(path):
+    import av
+
+    try:
+        format_name = AUDIO_FORMATS[os.path.splitext(path)[1]]
+        with av.open(path, format=format_name, options={"protocol_whitelist": "file"}) as container:
+            if not container.streams.audio:
+                raise ValueError("Missing audio stream.")
+            if container.duration and container.duration / av.time_base > MAX_AUDIO_SECONDS:
+                raise HTTPException(status_code=413, detail="Recording must be 3 minutes or shorter.")
+            duration = 0.0
+            for frame in container.decode(audio=0):
+                duration += frame.samples / frame.sample_rate
+                if duration > MAX_AUDIO_SECONDS:
+                    raise HTTPException(status_code=413, detail="Recording must be 3 minutes or shorter.")
+            if not duration:
+                raise ValueError("Missing audio samples.")
+    except HTTPException:
+        raise
+    except (OSError, ValueError, av.FFmpegError) as exc:
+        raise HTTPException(status_code=400, detail="Upload a valid audio recording.") from exc
+
+
+@asynccontextmanager
+async def uploaded_audio(file):
+    if file is None:
+        yield None
+        return
+    suffix = os.path.splitext(file.filename or "")[1].lower()
+    if suffix not in AUDIO_FORMATS:
+        suffix = ".wav"
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, f"recording{suffix}")
+            total = 0
+            with open(path, "wb") as output:
+                while chunk := await file.read(64 * 1024):
+                    total += len(chunk)
+                    if total > MAX_AUDIO_BYTES:
+                        raise HTTPException(status_code=413, detail="Recording must be 10 MiB or smaller.")
+                    output.write(chunk)
+            await run_in_threadpool(validate_audio, path)
+            yield path
+    finally:
+        await file.close()
+
 
 
 # --- Request Models ---
@@ -51,10 +127,11 @@ class VocabRequest(BaseModel):
 
 
 class SpeakingRequest(BaseModel):
-    part: int = Field(default=1, description="IELTS Speaking Part (1, 2, or 3)")
+    part: int = Field(default=1, ge=1, le=3, description="IELTS Speaking Part")
     prompt: str = Field(default="", description="Speaking prompt text")
     transcript: Optional[str] = Field(default=None, description="Pre-transcribed text if available")
-    audio_filepath: Optional[str] = Field(default=None, description="Path to audio file if already uploaded")
+    request_id: Optional[str] = None
+    model_config = {"extra": "forbid"}
 
 
 class SentenceBuilderRequest(BaseModel):
@@ -120,28 +197,18 @@ async def transcribe_speaking(file: UploadFile = File(...)):
     """
     Transcribes uploaded speaking audio file using OpenAI Whisper API (whisper-1) or Open-Source Faster-Whisper.
     """
-    if not file:
-        raise HTTPException(status_code=400, detail="Audio file must be provided.")
-
-    temp_dir = tempfile.gettempdir()
-    file_ext = os.path.splitext(file.filename or "")[1] or ".wav"
-    temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=file_ext, dir=temp_dir)
-    content = await file.read()
-    temp_file.write(content)
-    temp_file.close()
-
-    try:
-        text = ai_engine.transcribe_speaking(temp_file.name)
+    async with uploaded_audio(file) as path:
+        try:
+            text = await run_in_threadpool(ai_engine.transcribe_speaking, path)
+        except Exception as exc:
+            logger.warning("Speaking transcription failed.")
+            raise HTTPException(status_code=503, detail="Transcription is temporarily unavailable.") from exc
         return TranscriptionResponse(transcript=text)
-    except Exception as e:
-        logger.error(f"Transcribe speaking failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Transcribe speaking failed: {str(e)}")
-    finally:
-        if os.path.exists(temp_file.name):
-            try:
-                os.remove(temp_file.name)
-            except Exception as e:
-                logger.warning(f"Failed to remove temp audio file: {e}")
+
+
+@app.exception_handler(WritingUnavailable)
+async def writing_unavailable(_request: Request, _exc: WritingUnavailable):
+    return JSONResponse(status_code=503, content={"detail": "Writing evaluation is temporarily unavailable."})
 
 
 # --- Writing Evaluation ---
@@ -169,61 +236,47 @@ def explain_vocabulary(req: VocabRequest):
 
 @app.post("/v1/ai/evaluate-speaking", response_model=SpeakingEvaluation)
 @app.post("/api/v1/ai/evaluate-speaking", response_model=SpeakingEvaluation)
-async def evaluate_speaking(
-    file: Optional[UploadFile] = File(None),
-    part: Optional[int] = Form(None),
-    prompt: Optional[str] = Form(None),
-    transcript: Optional[str] = Form(None),
-    body: Optional[SpeakingRequest] = Body(None)
-):
-    audio_path = None
-    req_part = 1
-    req_prompt = ""
-    req_transcript = None
+async def evaluate_speaking(request: Request):
+    async def evaluate(fields, file=None):
+        try:
+            payload = SpeakingRequest.model_validate(fields)
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail="Invalid speaking evaluation input.") from exc
 
-    if body:
-        req_part = body.part
-        req_prompt = body.prompt
-        req_transcript = body.transcript
-        audio_path = body.audio_filepath
+        if not file and not (payload.transcript or "").strip():
+            raise HTTPException(
+                status_code=400,
+                detail="Neither audio_filepath nor transcript_text was provided for speaking evaluation.",
+            )
 
-    if part is not None:
-        req_part = part
-    if prompt is not None:
-        req_prompt = prompt
-    if transcript is not None:
-        req_transcript = transcript
-
-    if file:
-        temp_dir = tempfile.gettempdir()
-        file_ext = os.path.splitext(file.filename or "")[1] or ".wav"
-        temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=file_ext, dir=temp_dir)
-        content = await file.read()
-        temp_file.write(content)
-        temp_file.close()
-        audio_path = temp_file.name
-
-    try:
-        res = await ai_engine.evaluate_speaking(
-            audio_filepath=audio_path,
-            transcript_text=req_transcript,
-            part=req_part,
-            prompt=req_prompt
-        )
-        return res
-    except ValueError as ve:
-        raise HTTPException(status_code=400, detail=str(ve))
-    except RuntimeError as re:
-        raise HTTPException(status_code=500, detail=str(re))
-    except Exception as e:
-        logger.error(f"Unexpected error in evaluate_speaking endpoint: {e}")
-        raise HTTPException(status_code=500, detail=f"Internal Server Error: {str(e)}")
-    finally:
-        if file and audio_path and os.path.exists(audio_path):
+        async with uploaded_audio(file) as path:
             try:
-                os.remove(audio_path)
-            except Exception as e:
-                logger.warning(f"Failed to remove temp audio file: {e}")
+                transcript = (payload.transcript or "").strip()
+                if not transcript and path:
+                    transcript = await run_in_threadpool(ai_engine.transcribe_speaking, path)
+                if not transcript:
+                    raise HTTPException(status_code=400, detail="No speech was detected.")
+                return await ai_engine.evaluate_speaking(
+                    audio_filepath=None, transcript_text=transcript, part=payload.part, prompt=payload.prompt,
+                )
+            except HTTPException:
+                raise
+            except Exception as exc:
+                logger.warning("Speaking evaluation failed.")
+                raise HTTPException(status_code=503, detail="Speaking evaluation is temporarily unavailable.") from exc
+
+    if request.headers.get("content-type", "").startswith("application/json"):
+        try:
+            fields = await request.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid speaking evaluation input.") from exc
+        return await evaluate(fields)
+
+    async with request.form(max_files=1, max_fields=3) as form:
+        file = form.get("file")
+        if file is not None and not isinstance(file, FormUploadFile):
+            raise HTTPException(status_code=400, detail="Upload a valid audio recording.")
+        return await evaluate({key: value for key, value in form.items() if key != "file"}, file)
 
 
 # --- Sentence Builder ---

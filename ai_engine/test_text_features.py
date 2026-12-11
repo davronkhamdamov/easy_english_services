@@ -30,6 +30,8 @@ class TextFeatureTests(unittest.TestCase):
         self.zai_completion = self.zai.ZaiClient.return_value.chat.completions.create
 
     def test_writing_routes_accept_legacy_keys_and_preserve_precedence(self):
+        self.engine.openai_api_key = "test-openai"
+        self.openai_completion.return_value = completion('{"strengths": ["Essay feedback"]}')
         with patch.object(self.engine, "evaluate_writing", wraps=self.engine.evaluate_writing) as evaluate:
             for path, key in (
                 ("/v1/ai/evaluate-writing", "essay_text"),
@@ -49,7 +51,7 @@ class TextFeatureTests(unittest.TestCase):
         response = self.client.post(path, json={"essay_text": " ", "essay": "Ignored"})
         self.assertEqual((response.status_code, response.json()), (400, {"detail": "Essay text cannot be empty."}))
 
-    def test_writing_uses_openai_then_zai_then_mock(self):
+    def test_writing_uses_openai_then_zai_then_returns_unavailable(self):
         self.engine.openai_api_key = "test-openai"
         self.engine.zai_api_key = "test-zai"
         self.openai_completion.return_value = completion('{"strengths": ["OpenAI feedback"]}')
@@ -81,7 +83,9 @@ class TextFeatureTests(unittest.TestCase):
 
         self.zai_completion.return_value = completion("invalid JSON")
         response = self.client.post(url, json=payload)
-        self.assertIn("Well-developed body paragraphs", response.json()["strengths"][0])
+        self.assertEqual(response.status_code, 503)
+        self.engine.openai_api_key = self.engine.zai_api_key = ""
+        self.assertEqual(self.client.post(url, json=payload).status_code, 503)
 
     def test_vocabulary_preserves_word_when_zai_omits_it_and_falls_back_on_bad_data(self):
         self.engine.zai_api_key = "test-zai"
